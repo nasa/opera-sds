@@ -6,6 +6,7 @@ import os
 from cmr import GranuleQuery, CMR_UAT
 import json
 import statistics
+import re
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -209,48 +210,105 @@ def compute_granule_latency(out_revision, inp_temporal, inp_revision):
     return out_inp_rev, out_inp_temp, inp_rev_inp_temp
 
 
-def parse_output_granules(output_results):
-    '''
-    iterate through one pass and retrieve only the data we need from latest input.
-    sometimes different products have the same latest input.
-    '''
 
-    shared_latest_input_dict = {}
+def _input_granule_reference(gran, prod_type):
+    """Return (native ID, sensor begin, sensor end), or None for ancillaries."""
+    if not isinstance(gran, str):
+        return None
+    name = os.path.basename(gran)
+    if prod_type in ("CSLC-S1", "RTC-S1"):
+        m = re.fullmatch(r"(S1[A-Z]_[A-Z0-9]+_SLC__[A-Z0-9]+_(\d{8}T\d{6})_(\d{8}T\d{6})_[A-Z0-9]+_[A-Z0-9]+_[A-Z0-9]+)(?:-SLC|\.SAFE|\.zip)?", name)
+        if m:
+            return m.group(1) + "-SLC", m.group(2), m.group(3)
+    elif prod_type == "DSWx-HLS":
+        m = re.fullmatch(r"(HLS\.[LS]30\.[A-Z0-9]+\.(\d{7}T\d{6})\.v\d+\.\d+)(?:\.[A-Za-z0-9_-]+\.tif|\.tif)?", name)
+        if m:
+            return m.group(1), m.group(2), m.group(2)
+    elif prod_type == "DSWx-S1":
+        m = re.fullmatch(r"(OPERA_L2_RTC-S1_[^_]+_(\d{8}T\d{6}Z)_\d{8}T\d{6}Z_[^_]+_[^_]+_v\d+\.\d+)(?:_[^.]+)?(?:\.h5|\.tif|\.tiff)?", name)
+        if m:
+            # Search CMR within the sensing-time window, not creation time.
+            return m.group(1), m.group(2), m.group(2)
+    return None
+
+
+
+def _cmr_timestamp(value):
+    """Parse timezone-qualified CMR timestamps, preserving fractional seconds."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value
+    ):
+        raise ValueError("expected timezone-qualified ISO-8601 timestamp")
+    parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _cmr_items(batch):
+    """Reject malformed response envelopes rather than misreporting empty data."""
+    payload = json.loads(batch)
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ValueError("malformed CMR response: expected items list")
+    return payload["items"]
+
+
+def parse_output_granules(output_results):
+    """Keep every output's distinct science inputs until CMR revisions are known."""
+    output_inputs = []
     prod_type = None
-    output_to_inp_list_dict = []
-    inputgran_output_revision_dict = {}
-    input_granule_id_set = []
     cmr_output_end_time = ""
     cmr_input_begin_time = "9999999999999"
-
-    # the result is split in batches of 2000 results
+    prefixes = {"CSLC-S1": "S1", "RTC-S1": "S1",
+                "DSWx-HLS": "HLS.", "DSWx-S1": "OPERA_L2_RTC-S1_"}
     for batch in output_results:
-            # it is a string for some reason when using umm_json format so str to dict
-        umm_json_result = json.loads(batch)
-        granules = umm_json_result["items"]
-        for granule in granules:
-            gran_id = granule["meta"]["native-id"]
-            input_gran_list = granule["umm"]["InputGranules"]
-            revision_date = granule["meta"]["revision-date"]
-            # temporal_end = granule["umm"]["TemporalExtent"]["RangeDateTime"]["EndingDateTime"]
-            prod_type = gran_id.split("_")[2]
-            inp_collection = OUT_TO_INP_DICT[prod_type]
-
-            # we only need the latests input granule
-            input_granule, input_end_time, input_begin_time = get_latest_input_granule(input_gran_list, prod_type)
-
-            # print(input_granule, ", input_granule")
-            if cmr_output_end_time < input_end_time:
-                cmr_output_end_time = input_end_time
-            if cmr_input_begin_time > input_begin_time:
-                cmr_input_begin_time = input_begin_time
-
-            if input_granule not in inputgran_output_revision_dict:
-                inputgran_output_revision_dict[input_granule] = [revision_date]
-            else:
-                inputgran_output_revision_dict[input_granule].append(revision_date)
-
-    return prod_type, cmr_input_begin_time, cmr_output_end_time, inputgran_output_revision_dict
+        for granule in _cmr_items(batch):
+            gran_id = "<unknown>"
+            try:
+                gran_id = granule["meta"]["native-id"]
+                current_type = gran_id.split("_")[2]
+                if current_type not in prefixes:
+                    raise ValueError("unsupported product type")
+                revision = _cmr_timestamp(granule["meta"]["revision-date"])
+                inputs = granule["umm"]["InputGranules"]
+                if not isinstance(inputs, list) or not inputs:
+                    raise ValueError("expected nonempty InputGranules list")
+                if prod_type is not None and current_type != prod_type:
+                    raise ValueError("mixed product types in collection")
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+                logging.warning("Malformed output metadata for %s: %s; skipping latency", gran_id, exc)
+                continue
+            references = {}
+            for gran in inputs:
+                if not isinstance(gran, str) or not gran.strip():
+                    logging.warning("Malformed input reference %r for %s", gran, gran_id)
+                    references = {}
+                    break
+                ref = _input_granule_reference(gran, current_type)
+                if ref is None:
+                    if os.path.basename(gran).startswith(prefixes[current_type]):
+                        logging.warning("Cannot identify science input %r for %s", gran, gran_id)
+                        references = {}
+                        break
+                    continue
+                native, begin, end = ref
+                try:
+                    begin_dt = string_to_datetime(begin, gran_input=current_type)
+                    end_dt = string_to_datetime(end, gran_input=current_type)
+                    if begin_dt > end_dt:
+                        raise ValueError("begin after end")
+                except (ValueError, TypeError) as exc:
+                    logging.warning("Invalid science input time for %s: %s; %s", gran_id, gran, exc)
+                    references = {}
+                    break
+                references[native] = (begin, end)
+            if not references:
+                logging.warning("No complete identifiable science input set for %s; skipping latency", gran_id)
+                continue
+            prod_type = current_type
+            for begin, end in references.values():
+                cmr_input_begin_time = min(cmr_input_begin_time, begin)
+                cmr_output_end_time = max(cmr_output_end_time, end)
+            output_inputs.append((gran_id, revision, tuple(references)))
+    return prod_type, cmr_input_begin_time, cmr_output_end_time, output_inputs
 
 
 def cmr_input_search(cmr_input_begin_time, cmr_input_end_time, output_prod_type):
@@ -284,80 +342,78 @@ def cmr_input_search(cmr_input_begin_time, cmr_input_end_time, output_prod_type)
     return combined_results
 
 
+
 def parse_input_granules(gran_batch_result, inputgran_output_revision_dict, limit=None):
-    '''
-    oiterate through the cmr results and parse and match results
-    '''
+    """Compute one latency tuple per output using its latest input revision."""
     time_taken_dict = {
         "output_inp_revision_diff": [],
         "output_inp_temporal_diff": [],
         "inp_revision_inp_temporal_diff": []
     }
-
-    tracking_dict = {
-        "output_inp_revision_diff": {
-            "mode": 0
-        },
-        "output_inp_temporal_diff": {
-            "mode": 0
-        },
-        "inp_revision_inp_temporal_diff": {
-            "mode": 0
-        }
-    }
-
-    input_granule_id_set = list(inputgran_output_revision_dict.keys())
-
+    tracking_dict = {key: {"mode": None} for key in time_taken_dict}
+    needed = {granule_id for _, _, input_ids in inputgran_output_revision_dict for granule_id in input_ids}
+    metadata = {}
+    malformed_ids = set()
+    conflicting_latest_ids = set()
     for batch in gran_batch_result:
-            # it is a string for some reason when using umm_json format so str to dict
-        umm_json_result = json.loads(batch)
-        granules = umm_json_result["items"]
-        # print("cmr input search granule length", len(granules))
-        for granule in granules:
-            gran_id = granule["meta"]["native-id"]
-            if gran_id not in input_granule_id_set:
-                # print(gran_id, "not found in inputid_set skipping")
-                # print(gran_id, " NOT FOUND IN INPUTID_SET")
+        for granule in _cmr_items(batch):
+            try:
+                gran_id = granule["meta"]["native-id"]
+                if not isinstance(gran_id, str) or not gran_id:
+                    raise ValueError("expected nonempty native-id")
+            except (KeyError, TypeError, ValueError) as exc:
+                # Cannot prove whether this unidentified row is one of the needed inputs.
+                logging.warning("Malformed unidentified input metadata: %s; skipping all affected latency", exc)
+                return time_taken_dict
+            if gran_id not in needed:
                 continue
-            # print(gran_id, 'found in inputid_set')
-            inp_revision_date = granule["meta"]["revision-date"]
-            inp_temporal_end = granule["umm"]["TemporalExtent"]["RangeDateTime"]["EndingDateTime"]
-
-            for output_revision_date in inputgran_output_revision_dict[gran_id]:
-                # compute latency
-                out_inp_rev, out_inp_temp, inp_rev_inp_temp = compute_granule_latency(output_revision_date, inp_temporal_end, inp_revision_date)
-
-                # ignore values above our limit. this is to ignore outliers
-                if limit:
-                    if out_inp_rev > limit or out_inp_temp > limit or inp_rev_inp_temp > limit:
-                        continue
-
-                if out_inp_rev > tracking_dict["output_inp_revision_diff"]["mode"]:
-                    tracking_dict["output_inp_revision_diff"]["mode"] = out_inp_rev
-                    tracking_dict["output_inp_revision_diff"]["input_granule"] = gran_id
-                    tracking_dict["output_inp_revision_diff"]["output_revision_date"] = output_revision_date
-
-                if out_inp_temp > tracking_dict["output_inp_temporal_diff"]["mode"]:
-                    tracking_dict["output_inp_temporal_diff"]["mode"] = out_inp_temp
-                    tracking_dict["output_inp_temporal_diff"]["input_granule"] = gran_id
-                    tracking_dict["output_inp_temporal_diff"]["output_revision_date"] = output_revision_date
-
-                if inp_rev_inp_temp > tracking_dict["inp_revision_inp_temporal_diff"]["mode"]:
-                    tracking_dict["inp_revision_inp_temporal_diff"]["mode"] = inp_rev_inp_temp
-                    tracking_dict["inp_revision_inp_temporal_diff"]["input_granule"] = gran_id
-                    tracking_dict["inp_revision_inp_temporal_diff"]["output_revision_date"] = output_revision_date
-
-                time_taken_dict["output_inp_revision_diff"].append(out_inp_rev)
-                time_taken_dict["output_inp_temporal_diff"].append(out_inp_temp)
-                time_taken_dict["inp_revision_inp_temporal_diff"].append(inp_rev_inp_temp)
-
-    for k, v in tracking_dict.items():
-        print("largest " + k + " found:", tracking_dict[k]["mode"])
-        print("designated output revision date: ", tracking_dict[k]["output_revision_date"])
-        print("input granule " + k + ": " + tracking_dict[k]["input_granule"])
-
-
+            try:
+                revision_dt = _cmr_timestamp(granule["meta"]["revision-date"])
+                temporal_dt = _cmr_timestamp(granule["umm"]["TemporalExtent"]["RangeDateTime"]["EndingDateTime"])
+            except (KeyError, TypeError, ValueError) as exc:
+                logging.warning("Malformed metadata for input %s: %s", gran_id, exc)
+                # A corrupt duplicate could be the latest revision.
+                malformed_ids.add(gran_id)
+                continue
+            previous = metadata.get(gran_id)
+            if previous is None or revision_dt > previous[0]:
+                metadata[gran_id] = (revision_dt, temporal_dt)
+                # The newer, valid revision supersedes conflicts at older revisions.
+                # Malformed records stay quarantined separately: their order may be unknown.
+                conflicting_latest_ids.discard(gran_id)
+            elif revision_dt == previous[0] and temporal_dt != previous[1]:
+                conflicting_latest_ids.add(gran_id)
+    for gran_id in sorted(conflicting_latest_ids):
+        logging.warning("Conflicting latest-revision temporal metadata for input %s", gran_id)
+    uncertain_ids = malformed_ids | conflicting_latest_ids
+    for output_id, output_revision, input_ids in inputgran_output_revision_dict:
+        missing = [gran for gran in input_ids if gran not in metadata or gran in uncertain_ids]
+        if missing:
+            logging.warning("Missing or ambiguous CMR metadata for %s inputs %s; skipping latency", output_id, missing)
+            continue
+        gran_id = max(input_ids, key=lambda gran: (metadata[gran][0], gran))
+        revision, temporal = metadata[gran_id]
+        latencies = (
+            (output_revision - revision).total_seconds() / 86400,
+            (output_revision - temporal).total_seconds() / 86400,
+            (revision - temporal).total_seconds() / 86400,
+        )
+        if any(value < 0 for value in latencies):
+            logging.warning("Negative latency for %s using latest available CMR revision of %s: %s; later revisions may postdate output", output_id, gran_id, latencies)
+        if limit and any(value > limit for value in latencies):
+            logging.warning("Excluding latency for %s under existing %s-day limit: %s", output_id, limit, latencies)
+            continue
+        for key, value in zip(time_taken_dict, latencies):
+            time_taken_dict[key].append(value)
+            if tracking_dict[key]["mode"] is None or value > tracking_dict[key]["mode"]:
+                tracking_dict[key].update(mode=value, input_granule=gran_id, output_revision_date=output_revision)
+    for key, tracker in tracking_dict.items():
+        if tracker["mode"] is not None:
+            print("largest " + key + " found:", tracker["mode"])
+            print("designated output revision date: ", tracker["output_revision_date"])
+            print("input granule " + key + ": " + tracker["input_granule"])
     return time_taken_dict
+
 
 def compute_dist_s1_latency(collection, temporal_begin, updated_since, limit=None, uat=False):
     """
@@ -672,12 +728,14 @@ def get_prod_time_taken(collection, temporal_begin, updated_since, revision_delt
     print(f'Get products for {collection}')
     output_results = get_output_products(collection, temporal_begin, updated_since)
     # print("output_results", output_results)
-    if '"hits":0,' in output_results[0]:
+    if not output_results:
         print("hits 0")
         output_prod_type = collection
         return {}, output_prod_type
     output_prod_type, cmr_input_begin_time, cmr_input_end_time, inputgran_output_revision_dict = parse_output_granules(
         output_results)
+    if not inputgran_output_revision_dict:
+        return {}, output_prod_type or collection
     # prod_type, prod_time_taken_dict = parse_output_granules(output_results)
     #
     print(f'Get inputs for {output_prod_type}')
